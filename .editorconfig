@@ -1,0 +1,4 @@
+[*.{kt,kts}]
+# star-import a package once 2 of its names are used, so "Optimize imports" keeps them
+ij_kotlin_name_count_to_use_star_import = 2
+ij_kotlin_name_count_to_use_star_import_for_members = 2

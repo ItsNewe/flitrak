@@ -1,33 +1,17 @@
 package com.arca.flitrak
 
+import android.content.res.AssetManager
+import android.opengl.*
 import android.opengl.GLES30.*
-import android.opengl.GLSurfaceView
-import android.opengl.Matrix
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
+import android.os.*
 import android.util.Log
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
-import javax.microedition.khronos.egl.EGL10
+import java.nio.*
+import javax.microedition.khronos.egl.*
 import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
-import kotlin.math.abs
-import kotlin.math.acos
-import kotlin.math.asin
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.exp
-import kotlin.math.hypot
-import kotlin.math.ln
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.pow
-import kotlin.math.sin
-import kotlin.math.sqrt
-import kotlin.math.tan
+import kotlin.math.*
 
 const val R_KM = 6371.0
 private const val FOV = 45.0 // vertical, degrees
@@ -177,38 +161,15 @@ object MsaaChooser : GLSurfaceView.EGLConfigChooser {
     }
 }
 
-private val PLANE_VS = """#version 300 es
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNrm;
-layout(location = 2) in vec4 iPos;   // world km, heading rad
-layout(location = 3) in vec2 iStyle; // length km, colour index
-uniform mat4 uVP;
-uniform vec3 uSun;
-out vec3 vCol;
-const vec3 COLS[4] = vec3[4](vec3(1.0, 0.85, 0.3), vec3(0.6), vec3(0.9, 0.15, 0.15), vec3(0.3, 0.9, 1.0));
-void main() {
-    vec3 up = normalize(iPos.xyz);
-    vec3 east = normalize(vec3(up.z, 0.0, -up.x) + vec3(1e-6, 0.0, 0.0));
-    vec3 north = cross(up, east);
-    vec3 f = north * cos(iPos.w) + east * sin(iPos.w);
-    vec3 r = cross(f, up);
-    vec3 n = f * aNrm.x + up * aNrm.y + r * aNrm.z;
-    vCol = COLS[int(iStyle.y)] * (0.55 + 0.45 * abs(dot(n, uSun)));
-    gl_Position = uVP * vec4(iPos.xyz + (f * aPos.x + up * aPos.y + r * aPos.z) * iStyle.x, 1.0);
-}"""
 
-private val COLOR_FS = """#version 300 es
-precision mediump float;
-in vec3 vCol;
-out vec4 o;
-void main() { o = vec4(vCol, 1.0); }"""
 
-private val LINE_VS = """#version 300 es
-layout(location = 0) in vec3 aPos;
-uniform mat4 uVP;
-uniform vec3 uColor;
-out vec3 vCol;
-void main() { vCol = uColor; gl_Position = uVP * vec4(aPos, 1.0); }"""
+
+/** GLSL source of assets/shaders/[name], with [defines] inserted after its #version line */
+internal fun shader(assets: AssetManager, name: String, defines: String = ""): String {
+    val s = assets.open("shaders/$name").bufferedReader().use { it.readText() }
+    val line = s.indexOf('\n') + 1
+    return s.substring(0, line) + defines + s.substring(line)
+}
 
 internal fun program(vs: String, fs: String): Int {
     fun shader(type: Int, src: String) = glCreateShader(type).also {
@@ -235,6 +196,7 @@ internal fun floats(n: Int): FloatBuffer = ByteBuffer.allocateDirect(n * 4).orde
 /** Globe, aircraft and the followed flight's trail, starting over [start] (lat, lon, camera distance km) */
 class GlobeRenderer(
     cacheDir: File,
+    private val assets: AssetManager,
     private val density: Float,
     start: Triple<Double, Double, Double>,
     private val onHover: (String?) -> Unit,
@@ -244,7 +206,7 @@ class GlobeRenderer(
     @Volatile var vectors = false // radar-style speed vectors
     @Volatile var orbitSpeed = 3.0 // deg/s the follow camera circles the aircraft, 0 = stays behind it
 
-    private val earth = EarthTiles(cacheDir)
+    private val earth = EarthTiles(cacheDir, assets)
     private val main = Handler(Looper.getMainLooper())
 
     // camera goal, guarded by this
@@ -350,8 +312,8 @@ class GlobeRenderer(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         earth.init()
-        planeProg = program(PLANE_VS, COLOR_FS)
-        lineProg = program(LINE_VS, COLOR_FS)
+        planeProg = program(shader(assets, "plane.vert"), shader(assets, "color.frag"))
+        lineProg = program(shader(assets, "line.vert"), shader(assets, "color.frag"))
         MESH_LIST.forEachIndexed { k, mesh ->
             meshVerts[k] = mesh.size / 6
             vao[k] = gen(::glGenVertexArrays)
@@ -440,9 +402,9 @@ class GlobeRenderer(
         cpuNs += System.nanoTime() - cpu0
         if (t - fpsT > 5) {
             if (BuildConfig.DEBUG) Log.d(
-                "Globe", "%.1f fps, cpu %.1f ms/frame (earth %.1f, aircraft %.1f), %d tiles, %d uploads, %dk aircraft triangles, GL error %d".format(
+                "Globe", "%.1f fps, cpu %.1f ms/frame (earth %.1f, aircraft %.1f), %d tiles, %d uploads, %dk aircraft triangles, %dk building triangles, GL error %d".format(
                     frames / (t - fpsT), cpuNs / 1e6 / frames, earthNs / 1e6 / frames, airNs / 1e6 / frames,
-                    earth.drawn, earth.uploads, triangles / 1000, glGetError(),
+                    earth.drawn, earth.uploads, triangles / 1000, earth.buildingTriangles / 1000, glGetError(),
                 )
             )
             earth.uploads = 0

@@ -1,96 +1,42 @@
 package com.arca.flitrak
 
 import android.app.Activity
-import android.content.Context
-import android.content.SharedPreferences
+import android.content.*
 import android.opengl.GLSurfaceView
-import android.os.Bundle
-import android.os.SystemClock
-import android.view.Choreographer
+import android.os.*
 import android.util.Log
-import android.icu.util.TimeZone as IcuTimeZone
+import android.view.Choreographer
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.activity.compose.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusDirection
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.text.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.focus.*
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.*
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.input.*
+import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.edit
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.*
+import androidx.lifecycle.compose.*
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
-import androidx.tv.material3.Button
-import androidx.tv.material3.ExperimentalTvMaterial3Api
-import androidx.tv.material3.LocalContentColor
-import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.Switch
-import androidx.tv.material3.Text
+import androidx.tv.material3.*
 import com.arca.flitrak.ui.theme.FlitrakTheme
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
+import java.net.*
+import java.time.*
+import java.time.format.*
 import java.util.Locale
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.*
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import android.icu.util.TimeZone as IcuTimeZone
 
 private const val GLOBAL_COST = 4 // OpenSky credits for a worldwide /states/all
 private const val GLOBAL_EVERY_MS = 5 * 60_000L // while following, the rest of the world still refreshes
@@ -239,7 +185,7 @@ fun FlitrakApp() {
     val focus = remember { FocusRequester() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val renderer = remember {
-        GlobeRenderer(ctx.cacheDir, density, Triple(home.lat, home.lon, home.dist)) { hoveredId = it }
+        GlobeRenderer(ctx.cacheDir, ctx.assets, density, Triple(home.lat, home.lon, home.dist)) { hoveredId = it }
             .apply {
                 followDistance(followDist)
                 orbitSpeed = orbit.second
@@ -454,7 +400,8 @@ fun FlitrakApp() {
                     (if (BuildConfig.ARCGIS_KEY.isEmpty()) "" else "Powered by Esri: Esri, Vantor, GeoEye, Earthstar Geographics, " +
                         "CNES/Airbus DS, USDA, USGS, AeroGRID, IGN, and the GIS User Community · ") +
                         "Sentinel-2 cloudless - s2maps.eu by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2024)" +
-                        " · Night lights: NASA GIBS · Terrain: Mapzen, AWS Terrain Tiles · Flights & aircraft DB: The OpenSky Network",
+                        " · Night lights: NASA GIBS · Terrain: Mapzen, AWS Terrain Tiles · Buildings: OpenFreeMap © OpenMapTiles" +
+                        " © OpenStreetMap contributors · Flights & aircraft DB: The OpenSky Network",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.Gray,
                 )

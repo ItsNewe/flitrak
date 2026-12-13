@@ -2,10 +2,7 @@ package com.arca.flitrak
 
 import android.content.res.AssetManager
 import java.nio.ByteBuffer
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
+import kotlin.math.*
 
 /** Generic aircraft model, [scale] relative to SMALL. [code] as written by tools/aircraft_db.py */
 enum class Kind(val label: String, val scale: Float) {

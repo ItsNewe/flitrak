@@ -1,10 +1,7 @@
 package com.arca.flitrak
 
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
+import java.net.*
+import org.json.*
 
 /** Representation of /states/all: https://openskynetwork.github.io/opensky-api/rest.html#all-state-vectors */
 data class Aircraft(

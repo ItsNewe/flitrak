@@ -1,31 +1,16 @@
 package com.arca.flitrak
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.content.res.AssetManager
+import android.graphics.*
 import android.opengl.GLES30.*
 import android.opengl.GLUtils
 import android.util.Half
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
-import kotlin.math.PI
-import kotlin.math.acos
-import kotlin.math.atan
-import kotlin.math.cos
-import kotlin.math.ln
-import kotlin.math.tan
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sinh
-import kotlin.math.sqrt
+import java.net.*
+import java.nio.*
+import java.util.concurrent.*
+import kotlin.math.*
+import kotlinx.coroutines.*
 
 /** Web Mercator y (0 = north edge, 1 = south) to latitude */
 fun yToLat(y: Double) = Math.toDegrees(atan(sinh(PI * (1 - 2 * y))))
@@ -48,6 +33,21 @@ private const val GIBS = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best"
 private const val DAY = 0
 private const val NIGHT = 1
 private const val HEIGHT = 2
+private const val BUILD = 3 // 3D buildings, a mesh per zoom 14 tile rather than a texture
+private const val BUILD_ZOOM = 14 // OpenMapTiles' deepest; also where buildings start to show
+private const val BUILDINGS_KM = 6.0 // drawn for tiles this close to the eye: a dense city tile is ~80k triangles
+private const val MAX_BUILDING_TILES = 6 // nearest zoom 14 tiles with buildings drawn
+private val DEFINES = "#define GRID $GRID.0\n#define GRID1 ${GRID + 1}.0\n" // for the shaders' height grid sampling
+private const val MAX_MESHES = 16
+/** Ground km per 4096th of zoom 14 tile row [y] */
+private fun kmPerUnit(y: Int) = 2 * PI * R_KM * cos(Math.toRadians(yToLat((y + 0.5) / (1 shl BUILD_ZOOM)))) / (1 shl BUILD_ZOOM) / 4096
+
+// building program uniforms, located once
+private val BU = arrayOf(
+    "uVP", "uSun", "uExag", "uOrigin", "uEast", "uNorth", "uUp", "uK", "uSub", "uDayUv", "uNightUv", "uHeightUv",
+)
+
+private const val OFM = "https://tiles.openfreemap.org/planet" // TileJSON, its tile URL changes with each weekly build
 
 // Esri World Imagery (~0.5-1 m/px in cities) only close up: the free tier is 2M tiles a month, and the wide views an
 // all-day auto-tracking TV shows would use that up; Sentinel-2 cloudless covers those
@@ -67,13 +67,19 @@ private fun url(layer: Int, z: Int, x: Int, y: Int) = when {
 }
 private const val GRID = 16 // quads per tile side, heights sampled at the (GRID+1)² vertices
 // disk cache folder per layer, named after source and stored format: renaming one drops its old files
-private val CACHE_DIRS = arrayOf("s2cloudless-2024", "citylights-2012", "terrarium-h${GRID + 1}", "esri-world-imagery")
+private val CACHE_DIRS = arrayOf(
+    "s2cloudless-2024", "citylights-2012", "terrarium-h${GRID + 1}", "esri-world-imagery", "openfreemap-buildings",
+)
 
 @Volatile private var esriOff = false // after a 4xx (quota used up, bad key): Sentinel-2 for the rest of the session
 
 private fun esri(z: Int) = z >= ESRI_FROM_ZOOM && BuildConfig.ARCGIS_KEY.isNotEmpty() && !esriOff
 
-private fun cacheDir(layer: Int, z: Int) = if (layer == DAY && esri(z)) CACHE_DIRS[3] else CACHE_DIRS[layer]
+private fun cacheDir(layer: Int, z: Int) = when {
+    layer == BUILD -> CACHE_DIRS[4]
+    layer == DAY && esri(z) -> CACHE_DIRS[3]
+    else -> CACHE_DIRS[layer]
+}
 
 private fun maxZoom(layer: Int) = if (layer == DAY && esri(ESRI_MAX_ZOOM)) ESRI_MAX_ZOOM else MAX_ZOOM[layer]
 private val MIN_ZOOM = intArrayOf(0, 0, 5) // relief is invisible from further out
@@ -88,50 +94,8 @@ private val RELIEF_HORIZON = acos(R_KM / (R_KM + MAX_RELIEF_KM)) // how far past
 private const val BASE_ZOOM = 5 // always fetched first: a few dozen tiles give every view a blurry but complete cover
 private const val CACHE_MAX = 300L shl 20 // bytes on disk, trimmed to 3/4 when exceeded
 
-private val VS = """#version 300 es
-layout(location = 0) in vec3 aST; // s, t within the tile, 1 = skirt
-uniform mat4 uVP;
-uniform vec4 uTile; // Mercator x0, y0, size, skirt depth km
-uniform vec4 uHeightUv; // scale xy, offset zw into an ancestor's height grid
-uniform float uExag; // relief exaggeration
-uniform sampler2D uHeight; // km at the grid vertices, at texel centres
-out vec2 vUv;
-out vec3 vPos;
-const float PI = 3.14159265;
-void main() {
-    vec2 m = uTile.xy + aST.xy * uTile.z;
-    float lat = m.y <= 0.0 ? PI / 2.0 : m.y >= 1.0 ? -PI / 2.0 : atan(sinh(PI * (1.0 - 2.0 * m.y))); // poles fill the caps
-    float lon = m.x * 2.0 * PI - PI;
-    vec2 a = aST.xy * uHeightUv.xy + uHeightUv.zw;
-    float h = texture(uHeight, (a * ${GRID}.0 + 0.5) / ${GRID + 1}.0).r;
-    vPos = (6371.0 + h * uExag - aST.z * uTile.w) * vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
-    vUv = aST.xy;
-    gl_Position = uVP * vec4(vPos, 1.0);
-}"""
 
-private val FS = """#version 300 es
-precision highp float;
-uniform sampler2D uDay;
-uniform sampler2D uNight;
-uniform vec4 uDayUv;   // scale xy, offset zw into an ancestor tile
-uniform vec4 uNightUv;
-uniform vec3 uSun;
-uniform vec3 uEye;
-in vec2 vUv;
-in vec3 vPos;
-out vec4 o;
-void main() {
-    vec3 n = normalize(vPos);
-    float s = dot(n, uSun); // sine of the sun's elevation
-    vec3 c = texture(uDay, vUv * uDayUv.xy + uDayUv.zw).rgb * mix(0.07, 1.0, smoothstep(-0.08, 0.08, s));
-    // power curve keeps city cores, drops the diffuse glow that blurs into blobs when magnified
-    float lights = pow(dot(texture(uNight, vUv * uNightUv.xy + uNightUv.zw).rgb, vec3(0.3, 0.5, 0.2)), 1.8) * 1.3;
-    c += vec3(1.0, 0.78, 0.45) * lights * (1.0 - smoothstep(-0.1, 0.0, s)); // on after sunset, full by ~-6 deg
-    c += vec3(1.0, 0.45, 0.15) * 0.22 * (1.0 - smoothstep(0.0, 0.06, abs(s))); // day/night boundary
-    float rim = pow(1.0 - max(dot(n, normalize(uEye - vPos)), 0.0), 4.0);
-    c += vec3(0.3, 0.55, 1.0) * rim * (0.15 + 0.85 * smoothstep(-0.2, 0.2, s)); // atmosphere
-    o = vec4(c, 1.0);
-}"""
+
 
 /** Terrarium PNG (m = R·256 + G + B/256 − 32768) to km at the tile's (GRID+1)² vertices, as half floats; sea floor = 0 */
 private fun heights(bmp: Bitmap): ShortArray {
@@ -147,8 +111,16 @@ private fun heights(bmp: Bitmap): ShortArray {
 /** GL texture of a tile, [frame] it was last drawn in */
 private class Tex(val id: Int, var frame: Int)
 
+/**
+ * GL buffers of a zoom 14 tile's buildings, triangles of bucket b being indices [buckets] (b) until (b + 1); the
+ * tile's centre [origin] (km) and local [axes] (east, north, up), [k] km per tile unit
+ */
+private class Mesh(val vao: Int, val buffers: IntArray, val buckets: IntArray, val origin: FloatArray, val axes: FloatArray, val k: Float) {
+    var drawnIn = 0
+}
+
 /** Globe surface from Mercator tiles: quadtree LOD, imagery + elevation textures in LRUs, disk cache. GL thread except loads */
-class EarthTiles(private val cacheDir: File) {
+class EarthTiles(private val cacheDir: File, private val assets: AssetManager) {
     private var frame = 0
     // LRU per layer; past the cap it only evicts textures not drawn this frame, else visible tiles would evict
     // each other every frame and flicker between sharp and blurry
@@ -158,6 +130,21 @@ class EarthTiles(private val cacheDir: File) {
                 (size > MAX_TEXTURES[layer] && e.value.frame != frame).also { if (it) glDeleteTextures(1, intArrayOf(e.value.id), 0) }
         }
     }
+    private val meshes = object : LinkedHashMap<Long, Mesh>(32, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, Mesh>) =
+            (size > MAX_MESHES && e.value.drawnIn != frame).also {
+                if (it) {
+                    glDeleteVertexArrays(1, intArrayOf(e.value.vao), 0)
+                    glDeleteBuffers(2, e.value.buffers, 0)
+                }
+            }
+    }
+    private val uvTmp = FloatArray(4)
+    private val buildingTiles = ArrayList<Pair<Double, Long>>() // terrain tiles at zoom 14+ near the eye: distance km, key
+    private val buildingNear = HashMap<Long, Double>() // their zoom 14 ancestors, nearest distance
+    private val bu = IntArray(BU.size) // building program uniform locations
+    @Volatile private var ofmTiles: String? = null
+    private var buildingProg = 0
     private val loading = ConcurrentHashMap.newKeySet<Long>()
     private val retryAt = ConcurrentHashMap<Long, Long>()
     private val ready = ConcurrentLinkedQueue<Pair<Long, Any>>() // Bitmap or ShortArray of heights
@@ -189,6 +176,7 @@ class EarthTiles(private val cacheDir: File) {
     private var halfH = 1.0
     var drawn = 0 // tiles last frame, for the debug log
     var uploads = 0 // since the last debug log
+    var buildingTriangles = 0 // last frame
 
     init {
         scope.launch { trimCache() }
@@ -197,8 +185,15 @@ class EarthTiles(private val cacheDir: File) {
     /** (Re)creates GL objects for a new context */
     fun init() {
         textures.forEach { it.clear() } // ids died with the old context
+        meshes.clear()
+        buildingProg = program(shader(assets, "building.vert", DEFINES), shader(assets, "building.frag"))
+        glUseProgram(buildingProg)
+        glUniform1i(glGetUniformLocation(buildingProg, "uDay"), DAY)
+        glUniform1i(glGetUniformLocation(buildingProg, "uNight"), NIGHT)
+        glUniform1i(glGetUniformLocation(buildingProg, "uHeight"), HEIGHT)
+        BU.forEachIndexed { i, name -> bu[i] = glGetUniformLocation(buildingProg, name) }
         loading.clear()
-        prog = program(VS, FS)
+        prog = program(shader(assets, "terrain.vert", DEFINES), shader(assets, "terrain.frag"))
         uTile = glGetUniformLocation(prog, "uTile")
         uUv[DAY] = glGetUniformLocation(prog, "uDayUv")
         uUv[NIGHT] = glGetUniformLocation(prog, "uNightUv")
@@ -287,11 +282,21 @@ class EarthTiles(private val cacheDir: File) {
     }
 
     fun draw(vp: FloatArray, eye: DoubleArray, sun: FloatArray, focal: Double, width: Int, height: Int, exag: Double) {
-        repeat(4) { // spread uploads over frames
-            val (key, data) = ready.poll() ?: return@repeat
+        var budget = 4 // spread uploads over frames, at most one building mesh: they're megabytes
+        while (budget-- > 0) {
+            val (key, data) = ready.poll() ?: break
             val layer = (key shr 56).toInt()
-            textures[layer][key] = Tex(if (data is Bitmap) texture(data, true) else heightTexture(data as ShortArray, GRID + 1), frame)
-            if (data is ShortArray) grids[key] = FloatArray(data.size) { Half.toFloat(data[it]) }
+            when (data) {
+                is BuildingMesh -> {
+                    meshes[key] = mesh(data, (key shr 24 and 0xFFFFFF).toInt(), (key and 0xFFFFFF).toInt())
+                    budget = 0
+                }
+                is Bitmap -> textures[layer][key] = Tex(texture(data, true), frame)
+                is ShortArray -> {
+                    textures[layer][key] = Tex(heightTexture(data, GRID + 1), frame)
+                    grids[key] = FloatArray(data.size) { Half.toFloat(data[it]) }
+                }
+            }
             uploads++
             loading.remove(key)
         }
@@ -315,6 +320,7 @@ class EarthTiles(private val cacheDir: File) {
         glBindVertexArray(vao)
         drawn = 0
         for (x in 0..3) for (y in 0..3) visit(2, x, y) // from zoom 2: a smooth enough silhouette
+        drawBuildings(exag)
         glBindVertexArray(0)
         // nearest first, so the view sharpens where the eye is
         wanted.sortBy { it.first }
@@ -392,10 +398,98 @@ class EarthTiles(private val cacheDir: File) {
         // skirts reach below the tallest exaggerated relief, which a flat neighbour (heights still loading) can't hide
         glUniform4f(uTile, x.toFloat() / n, y.toFloat() / n, 1f / n, (tileKm * 0.02).coerceIn(20.0, 30.0).toFloat())
         // all in sunlight: no city lights to fetch or sample
-        val sunlit = g[27] * sun[0] + g[28] * sun[1] + g[29] * sun[2] > kotlin.math.sin(g[30] + 0.02)
+        val sunlit = g[27] * sun[0] + g[28] * sun[1] + g[29] * sun[2] > sin(g[30] + 0.02)
         for (layer in 0..2) bind(layer, z, x, y, nearest, layer == NIGHT && sunlit)
         glDrawElements(GL_TRIANGLES, indices, GL_UNSIGNED_SHORT, 0)
         drawn++
+        if (z >= BUILD_ZOOM && nearest < BUILDINGS_KM) {
+            buildingTiles += nearest to key(0, z, x, y)
+            val k = key(BUILD, BUILD_ZOOM, x shr (z - BUILD_ZOOM), y shr (z - BUILD_ZOOM))
+            buildingNear[k] = min(buildingNear[k] ?: Double.MAX_VALUE, nearest)
+        }
+    }
+
+    private fun mesh(data: BuildingMesh, x: Int, y: Int): Mesh {
+        val vao = gen(::glGenVertexArrays)
+        val buffers = IntArray(2).also { glGenBuffers(2, it, 0) }
+        glBindVertexArray(vao)
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0])
+        glBufferData(GL_ARRAY_BUFFER, data.vertices.capacity(), data.vertices, GL_STATIC_DRAW)
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1])
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, data.indices.capacity() * 4, data.indices, GL_STATIC_DRAW)
+        val stride = BUILDING_VERTEX_BYTES
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(0, 2, GL_UNSIGNED_SHORT, false, stride, 0)
+        glEnableVertexAttribArray(1)
+        glVertexAttribPointer(1, 2, GL_UNSIGNED_SHORT, false, stride, 4)
+        glEnableVertexAttribArray(2)
+        glVertexAttribPointer(2, 2, GL_SHORT, false, stride, 8)
+        glEnableVertexAttribArray(3)
+        glVertexAttribPointer(3, 3, GL_BYTE, true, stride, 12)
+        glBindVertexArray(0)
+        // the tile's centre and east/north/up, in doubles once rather than trigonometry per vertex every frame
+        val n = 1 shl BUILD_ZOOM
+        val lat = Math.toRadians(yToLat((y + 0.5) / n))
+        val lon = Math.toRadians((x + 0.5) / n * 360 - 180)
+        val axes = doubleArrayOf(
+            cos(lon), 0.0, -sin(lon), // east
+            -sin(lat) * sin(lon), cos(lat), -sin(lat) * cos(lon), // north
+            cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon), // up
+        )
+        val origin = FloatArray(3) { (axes[6 + it] * R_KM).toFloat() }
+        return Mesh(vao, buffers, data.buckets, origin, FloatArray(9) { axes[it].toFloat() }, kmPerUnit(y).toFloat())
+            .also { it.drawnIn = frame }
+    }
+
+    /**
+     * Buildings of the [MAX_BUILDING_TILES] nearest zoom 14 tiles: each terrain tile marked by [visit] draws its own
+     * buckets with its own textures, so roofs show the same aerial photo as the ground around them
+     */
+    private fun drawBuildings(exag: Double) {
+        buildingTriangles = 0
+        if (buildingNear.isEmpty()) return
+        val keep = buildingNear.entries.sortedBy { it.value }.take(MAX_BUILDING_TILES).mapTo(HashSet()) { it.key }
+        for ((k, dist) in buildingNear) if (k in keep && k !in meshes && k !in loading) wanted += dist to k
+        glUseProgram(buildingProg)
+        glUniformMatrix4fv(bu[0], 1, false, vp, 0)
+        glUniform3fv(bu[1], 1, sun, 0)
+        glUniform1f(bu[2], exag.toFloat())
+        val uv = uvTmp
+        for ((_, t) in buildingTiles) {
+            val z = (t shr 48 and 0xFF).toInt()
+            val x = (t shr 24 and 0xFFFFFF).toInt()
+            val y = (t and 0xFFFFFF).toInt()
+            val d = z - BUILD_ZOOM
+            val k = key(BUILD, BUILD_ZOOM, x shr d, y shr d)
+            if (k !in keep) continue
+            val m = meshes[k] ?: continue
+            m.drawnIn = frame
+            // the terrain tile's buckets: one contiguous range in Morton order
+            val rx = x - (x shr d shl d)
+            val ry = y - (y shr d shl d)
+            val shift = 2 * (BUCKET_LEVELS - d)
+            val first = morton(rx, ry) shl shift
+            val start = m.buckets[first]
+            val count = m.buckets[first + (1 shl shift)] - start
+            if (count == 0) continue
+            for ((layer, loc) in arrayOf(DAY to bu[9], NIGHT to bu[10], HEIGHT to bu[11])) {
+                glActiveTexture(GL_TEXTURE0 + layer)
+                glBindTexture(GL_TEXTURE_2D, lookup(layer, z, x, y, uv))
+                glUniform4f(loc, uv[0], uv[1], uv[2], uv[3])
+            }
+            glUniform3fv(bu[3], 1, m.origin, 0)
+            glUniform3fv(bu[4], 1, m.axes, 0)
+            glUniform3fv(bu[5], 1, m.axes, 3)
+            glUniform3fv(bu[6], 1, m.axes, 6)
+            glUniform1f(bu[7], m.k)
+            val s = (1 shl d).toFloat()
+            glUniform4f(bu[8], s, s, -rx.toFloat(), -ry.toFloat())
+            glBindVertexArray(m.vao)
+            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, start * 4)
+            buildingTriangles += count / 3
+        }
+        buildingTiles.clear()
+        buildingNear.clear()
     }
 
     /**
@@ -415,27 +509,42 @@ class EarthTiles(private val cacheDir: File) {
             if (zz - 3 > base) want(layer, zz - 3, xx shr 3, yy shr 3, dist / 2)
             want(layer, zz, xx, yy, dist)
         }
+        val uv = uvTmp
+        glBindTexture(GL_TEXTURE_2D, if (zz < 0) fallback[layer].also { uv.fill(0f); uv[0] = 1f; uv[1] = 1f } else lookup(layer, z, x, y, uv))
+        glUniform4f(uUv[layer], uv[0], uv[1], uv[2], uv[3])
+    }
+
+    /** Texture of the tile, else of its nearest loaded ancestor with its sub-rect in [uv], else the fallback */
+    private fun lookup(layer: Int, z: Int, x: Int, y: Int, uv: FloatArray): Int {
+        var zz = min(z, maxZoom(layer))
+        var xx = x shr (z - zz)
+        var yy = y shr (z - zz)
         while (zz >= MIN_ZOOM[layer]) {
             val tex = textures[layer][key(layer, zz, xx, yy)]
             if (tex != null) {
                 tex.frame = frame
                 val dz = z - zz
                 val sc = 1f / (1 shl dz)
-                glUniform4f(uUv[layer], sc, sc, (x - (xx shl dz)) * sc, (y - (yy shl dz)) * sc)
-                glBindTexture(GL_TEXTURE_2D, tex.id)
-                return
+                uv[0] = sc
+                uv[1] = sc
+                uv[2] = (x - (xx shl dz)) * sc
+                uv[3] = (y - (yy shl dz)) * sc
+                return tex.id
             }
             zz--
             xx = xx shr 1
             yy = yy shr 1
         }
-        glUniform4f(uUv[layer], 1f, 1f, 0f, 0f)
-        glBindTexture(GL_TEXTURE_2D, fallback[layer])
+        uv[0] = 1f
+        uv[1] = 1f
+        uv[2] = 0f
+        uv[3] = 0f
+        return fallback[layer]
     }
 
     private fun want(layer: Int, z: Int, x: Int, y: Int, priority: Double) {
         val key = key(layer, z, x, y)
-        if (key !in textures[layer] && key !in loading) wanted += priority to key
+        if (key !in textures[layer] && key !in loading) wanted += priority to key // imagery and heights only
     }
 
     // 24 bits a coordinate: zoom 18 has 262,144 tiles a side
@@ -451,7 +560,11 @@ class EarthTiles(private val cacheDir: File) {
         scope.launch {
             val file = File(cacheDir, "tiles/${cacheDir(layer, z)}/$z/$x/$y")
             try {
-                ready += key to if (layer == HEIGHT) {
+                ready += key to if (layer == BUILD) {
+                    // cached as the building layer alone: a fraction of the full tile
+                    val bytes = if (file.exists()) file.readBytes() else buildingLayer(download(ofmUrl(z, x, y))).also { save(file, it) }
+                    buildingMesh(bytes, kmPerUnit(y) * 1000)
+                } else if (layer == HEIGHT) {
                     // cached as the sampled grid, a few hundred bytes instead of the ~140 kB PNG
                     val n = (GRID + 1) * (GRID + 1)
                     if (file.length() == n * 2L) {
@@ -473,6 +586,7 @@ class EarthTiles(private val cacheDir: File) {
                     }
                 }
             } catch (e: Exception) { // offline or server error: retry later
+                if (layer == BUILD) android.util.Log.w("Globe", "buildings $z/$x/$y: $e")
                 if (e is HttpError && e.code in 400..499 && layer == DAY && esri(z)) {
                     esriOff = true
                     android.util.Log.w("Globe", "Esri imagery off for this session: HTTP ${e.code}")
@@ -489,6 +603,11 @@ class EarthTiles(private val cacheDir: File) {
         tmp.writeBytes(bytes)
         tmp.renameTo(file)
         if (downloads.incrementAndGet() % 500 == 0) trimCache() // the app may run for days
+    }
+
+    private fun ofmUrl(z: Int, x: Int, y: Int): String {
+        val t = ofmTiles ?: org.json.JSONObject(String(download(OFM))).getJSONArray("tiles").getString(0).also { ofmTiles = it }
+        return t.replace("{z}", "$z").replace("{x}", "$x").replace("{y}", "$y")
     }
 
     private fun download(url: String): ByteArray {

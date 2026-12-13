@@ -1,9 +1,8 @@
 package com.arca.flitrak
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Test
 import java.time.Instant
+import org.junit.Assert.*
+import org.junit.Test
 
 class GlobeMathTest {
     private fun plane(icao24: String, callsign: String?, lat: Double = 0.0, lon: Double = 0.0, track: Double? = null, v: Double? = null) =
@@ -63,6 +62,72 @@ class GlobeMathTest {
         assertEquals(1.5, sampleGrid(g, 2, 0.5, 0.5), 1e-6)
         assertEquals(3.0, sampleGrid(g, 2, 1.0, 1.0), 1e-6)
         assertEquals(2.5, sampleGrid(g, 2, 0.5, 1.0), 1e-6)
+    }
+
+    @Test
+    fun earClipping() {
+        fun area(p: IntArray, t: IntArray) = t.toList().chunked(3).sumOf { (a, b, c) ->
+            kotlin.math.abs(ringArea(intArrayOf(p[2 * a], p[2 * a + 1], p[2 * b], p[2 * b + 1], p[2 * c], p[2 * c + 1])))
+        }
+        val square = intArrayOf(0, 0, 10, 0, 10, 10, 0, 10)
+        assertEquals(200L, ringArea(square)) // positive: an MVT exterior ring (clockwise, y down)
+        assertEquals(6, earClip(square).size)
+        val l = intArrayOf(0, 0, 10, 0, 10, 5, 5, 5, 5, 10, 0, 10) // concave L, area 75
+        val t = earClip(l)
+        assertEquals(12, t.size)
+        assertEquals(150L, area(l, t)) // ×2, no overlap or gap
+    }
+
+    // protobuf writing, just enough for a vector tile
+    private fun varint(v: Long): ByteArray {
+        val out = ArrayList<Byte>()
+        var x = v
+        while (x >= 0x80) {
+            out += (x and 0x7F or 0x80).toByte()
+            x = x ushr 7
+        }
+        out += x.toByte()
+        return out.toByteArray()
+    }
+
+    private fun len(field: Int, data: ByteArray) = varint((field shl 3 or 2).toLong()) + varint(data.size.toLong()) + data
+    private fun num(field: Int, v: Long) = varint((field shl 3).toLong()) + varint(v)
+    private fun packed(field: Int, vararg v: Int) = len(field, v.fold(ByteArray(0)) { a, x -> a + varint(x.toLong()) })
+
+    @Test
+    fun buildingTile() {
+        val height = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).putDouble(20.0).array()
+        // 10×10 squares: MoveTo (x, y), LineTo +10,0 / 0,+10 / -10,0 (zigzag), ClosePath
+        fun square(x: Int, y: Int) = packed(2, 0, 0) + num(3, 3) +
+            packed(4, 9, (x shl 1) xor (x shr 31), (y shl 1) xor (y shr 31), 26, 20, 0, 0, 20, 19, 0, 15)
+        val features = len(2, square(0, 0)) + len(2, square(4080, 4080)) + len(2, square(-30, 100)) // last: centred outside
+        val building = len(1, "building".toByteArray()) + features + len(3, "render_height".toByteArray()) +
+            len(4, varint(3 shl 3 or 1) + height) + num(5, 4096)
+        // a layer before it with fields to skip over
+        val tile = len(3, len(1, "water".toByteArray()) + len(2, square(0, 0)) + num(5, 4096)) + len(3, building)
+        val only = buildingLayer(tile)
+        assertEquals(len(3, building).toList(), only.toList())
+        val mesh = buildingMesh(only, 1.0)
+        // per square: 4 walls of 4 vertices and 2 triangles, a roof of 4 vertices and 2 triangles
+        assertEquals(2 * 20 * BUILDING_VERTEX_BYTES, mesh.vertices.capacity())
+        assertEquals(2 * 30, mesh.indices.capacity())
+        assertEquals(30, mesh.buckets[1]) // first square in bucket 0 (Morton order)
+        assertEquals(30, mesh.buckets[255]) // second in the last one, bucket 255
+        assertEquals(60, mesh.buckets[256])
+        val roof = (20 - 1) * BUILDING_VERTEX_BYTES // a roof vertex: 20 m = 200 dm, normal up
+        assertEquals(200, (mesh.vertices.get(roof + 8).toInt() and 0xFF) or (mesh.vertices.get(roof + 9).toInt() shl 8))
+        assertEquals(127, mesh.vertices.get(roof + 14).toInt())
+        val wall = BUILDING_VERTEX_BYTES // second vertex of the first wall: 10 units along it at 1 m a unit = 100 dm
+        assertEquals(100, (mesh.vertices.get(wall + 10).toInt() and 0xFF) or (mesh.vertices.get(wall + 11).toInt() shl 8))
+        assertEquals(0, buildingMesh(buildingLayer(len(3, len(1, "water".toByteArray()))), 1.0).buckets.last())
+    }
+
+    @Test
+    fun mortonOrder() {
+        assertEquals(1, morton(1, 0))
+        assertEquals(2, morton(0, 1))
+        assertEquals(15, morton(3, 3))
+        assertEquals(255, morton(15, 15))
     }
 
     @Test
