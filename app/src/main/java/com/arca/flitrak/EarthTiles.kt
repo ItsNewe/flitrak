@@ -49,22 +49,37 @@ private const val DAY = 0
 private const val NIGHT = 1
 private const val HEIGHT = 2
 
+// Esri World Imagery (~0.5-1 m/px in cities) only close up: the free tier is 2M tiles a month, and the wide views an
+// all-day auto-tracking TV shows would use that up; Sentinel-2 cloudless covers those
+private const val ESRI_FROM_ZOOM = 13
+private const val ESRI_MAX_ZOOM = 18
+
 /**
- * Tile URL per layer: Sentinel-2 cloudless day imagery (EOX, ~10 m/px at zoom 14, CC BY-NC-SA), NASA GIBS city
- * lights (~600 m/px is plenty), AWS Terrain Tiles elevation (Terrarium)
+ * Tile URL per layer: day imagery from Esri close up, else Sentinel-2 cloudless (EOX, ~10 m/px at zoom 14,
+ * CC BY-NC-SA); NASA GIBS city lights (~600 m/px is plenty); AWS Terrain Tiles elevation (Terrarium)
  */
-private fun url(layer: Int, z: Int, x: Int, y: Int) = when (layer) {
-    DAY -> "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/$z/$y/$x.jpg"
-    NIGHT -> "$GIBS/VIIRS_CityLights_2012/default/GoogleMapsCompatible_Level8/$z/$y/$x.jpeg"
+private fun url(layer: Int, z: Int, x: Int, y: Int) = when {
+    layer == DAY && esri(z) ->
+        "https://ibasemaps-api.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/$z/$y/$x?token=${BuildConfig.ARCGIS_KEY}"
+    layer == DAY -> "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/$z/$y/$x.jpg"
+    layer == NIGHT -> "$GIBS/VIIRS_CityLights_2012/default/GoogleMapsCompatible_Level8/$z/$y/$x.jpeg"
     else -> "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$y.png"
 }
 private const val GRID = 16 // quads per tile side, heights sampled at the (GRID+1)² vertices
 // disk cache folder per layer, named after source and stored format: renaming one drops its old files
-private val CACHE_DIRS = arrayOf("s2cloudless-2024", "citylights-2012", "terrarium-h${GRID + 1}")
+private val CACHE_DIRS = arrayOf("s2cloudless-2024", "citylights-2012", "terrarium-h${GRID + 1}", "esri-world-imagery")
+
+@Volatile private var esriOff = false // after a 4xx (quota used up, bad key): Sentinel-2 for the rest of the session
+
+private fun esri(z: Int) = z >= ESRI_FROM_ZOOM && BuildConfig.ARCGIS_KEY.isNotEmpty() && !esriOff
+
+private fun cacheDir(layer: Int, z: Int) = if (layer == DAY && esri(z)) CACHE_DIRS[3] else CACHE_DIRS[layer]
+
+private fun maxZoom(layer: Int) = if (layer == DAY && esri(ESRI_MAX_ZOOM)) ESRI_MAX_ZOOM else MAX_ZOOM[layer]
 private val MIN_ZOOM = intArrayOf(0, 0, 5) // relief is invisible from further out
 private val MAX_ZOOM = intArrayOf(14, 8, 14) // past these, the ancestor's texture is magnified
 private val MAX_TEXTURES = intArrayOf(320, 96, 1024) // RGB565 + mipmaps ~171 kB each, heights 578 B
-private const val MAX_Z = 15 // geometry
+private const val MAX_Z = ESRI_MAX_ZOOM // geometry
 private const val TILE_PX = 256 // split a tile once it covers more screen pixels than its texture has
 private const val MAX_LOADING = 24
 const val MAX_EXAGGERATION = 2.0 // of the relief from afar, see GlobeRenderer
@@ -274,7 +289,7 @@ class EarthTiles(private val cacheDir: File) {
     fun draw(vp: FloatArray, eye: DoubleArray, sun: FloatArray, focal: Double, width: Int, height: Int, exag: Double) {
         repeat(4) { // spread uploads over frames
             val (key, data) = ready.poll() ?: return@repeat
-            val layer = (key shr 40).toInt()
+            val layer = (key shr 56).toInt()
             textures[layer][key] = Tex(if (data is Bitmap) texture(data, true) else heightTexture(data as ShortArray, GRID + 1), frame)
             if (data is ShortArray) grids[key] = FloatArray(data.size) { Half.toFloat(data[it]) }
             uploads++
@@ -389,7 +404,7 @@ class EarthTiles(private val cacheDir: File) {
      */
     private fun bind(layer: Int, z: Int, x: Int, y: Int, dist: Double, skip: Boolean) {
         glActiveTexture(GL_TEXTURE0 + layer)
-        var zz = min(z, MAX_ZOOM[layer])
+        var zz = min(z, maxZoom(layer))
         var xx = x shr (z - zz)
         var yy = y shr (z - zz)
         if (skip) zz = -1
@@ -423,17 +438,18 @@ class EarthTiles(private val cacheDir: File) {
         if (key !in textures[layer] && key !in loading) wanted += priority to key
     }
 
+    // 24 bits a coordinate: zoom 18 has 262,144 tiles a side
     private fun key(layer: Int, z: Int, x: Int, y: Int) =
-        (layer.toLong() shl 40) or (z.toLong() shl 32) or (x.toLong() shl 16) or y.toLong()
+        (layer.toLong() shl 56) or (z.toLong() shl 48) or (x.toLong() shl 24) or y.toLong()
 
     private fun request(key: Long) {
-        val layer = (key shr 40).toInt()
-        val z = (key shr 32 and 0xFF).toInt()
-        val x = (key shr 16 and 0xFFFF).toInt()
-        val y = (key and 0xFFFF).toInt()
+        val layer = (key shr 56).toInt()
+        val z = (key shr 48 and 0xFF).toInt()
+        val x = (key shr 24 and 0xFFFFFF).toInt()
+        val y = (key and 0xFFFFFF).toInt()
         if ((retryAt[key] ?: 0) > System.currentTimeMillis() || !loading.add(key)) return
         scope.launch {
-            val file = File(cacheDir, "tiles/${CACHE_DIRS[layer]}/$z/$x/$y")
+            val file = File(cacheDir, "tiles/${cacheDir(layer, z)}/$z/$x/$y")
             try {
                 ready += key to if (layer == HEIGHT) {
                     // cached as the sampled grid, a few hundred bytes instead of the ~140 kB PNG
@@ -457,6 +473,10 @@ class EarthTiles(private val cacheDir: File) {
                     }
                 }
             } catch (e: Exception) { // offline or server error: retry later
+                if (e is HttpError && e.code in 400..499 && layer == DAY && esri(z)) {
+                    esriOff = true
+                    android.util.Log.w("Globe", "Esri imagery off for this session: HTTP ${e.code}")
+                }
                 retryAt[key] = System.currentTimeMillis() + 15_000
                 loading.remove(key)
             }
@@ -477,7 +497,7 @@ class EarthTiles(private val cacheDir: File) {
             conn.connectTimeout = 15_000
             conn.readTimeout = 15_000
             conn.setRequestProperty("User-Agent", "Flitrak/${BuildConfig.VERSION_NAME} (Android TV)")
-            if (conn.responseCode != 200) error("HTTP ${conn.responseCode}")
+            if (conn.responseCode != 200) throw HttpError(conn.responseCode)
             return conn.inputStream.use { it.readBytes() }
         } finally {
             conn.disconnect()

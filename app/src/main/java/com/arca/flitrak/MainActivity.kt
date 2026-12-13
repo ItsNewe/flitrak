@@ -451,7 +451,9 @@ fun FlitrakApp() {
                 }
                 Text(help, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
                 Text(
-                    "Sentinel-2 cloudless - s2maps.eu by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2024)" +
+                    (if (BuildConfig.ARCGIS_KEY.isEmpty()) "" else "Powered by Esri: Esri, Vantor, GeoEye, Earthstar Geographics, " +
+                        "CNES/Airbus DS, USDA, USGS, AeroGRID, IGN, and the GIS User Community · ") +
+                        "Sentinel-2 cloudless - s2maps.eu by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2024)" +
                         " · Night lights: NASA GIBS · Terrain: Mapzen, AWS Terrain Tiles · Flights & aircraft DB: The OpenSky Network",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.Gray,

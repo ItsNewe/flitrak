@@ -26,6 +26,8 @@ android {
         buildConfigField("String", "OPENSKY_CLIENT_SECRET", "\"${localProps.getProperty("opensky.clientSecret", "")}\"")
         // daily API credits of the account, 0 = OpenSky default (4000 logged in, 400 anonymous)
         buildConfigField("int", "OPENSKY_DAILY_CREDITS", localProps.getProperty("opensky.dailyCredits", "0"))
+        // ArcGIS Location Platform API key for close-up imagery, optional: Sentinel-2 at every zoom without
+        buildConfigField("String", "ARCGIS_KEY", "\"${localProps.getProperty("arcgis.apikey", "")}\"")
     }
 
     buildTypes {
