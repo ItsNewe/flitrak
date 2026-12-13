@@ -20,6 +20,8 @@ import kotlin.math.PI
 import kotlin.math.acos
 import kotlin.math.atan
 import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.tan
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sinh
@@ -27,6 +29,20 @@ import kotlin.math.sqrt
 
 /** Web Mercator y (0 = north edge, 1 = south) to latitude */
 fun yToLat(y: Double) = Math.toDegrees(atan(sinh(PI * (1 - 2 * y))))
+
+/** Latitude to Web Mercator y, inverse of [yToLat] */
+fun latToY(lat: Double) = Math.toRadians(lat.coerceIn(-85.05, 85.05)).let { (1 - ln(tan(it) + 1 / cos(it)) / PI) / 2 }
+
+/** Bilinear sample of an n×n row-major grid at u, v in 0..1 */
+fun sampleGrid(g: FloatArray, n: Int, u: Double, v: Double): Double {
+    val gx = u.coerceIn(0.0, 1.0) * (n - 1)
+    val gy = v.coerceIn(0.0, 1.0) * (n - 1)
+    val i = gx.toInt().coerceAtMost(n - 2)
+    val j = gy.toInt().coerceAtMost(n - 2)
+    val tx = gx - i
+    val ty = gy - j
+    return (g[j * n + i] * (1 - tx) + g[j * n + i + 1] * tx) * (1 - ty) + (g[(j + 1) * n + i] * (1 - tx) + g[(j + 1) * n + i + 1] * tx) * ty
+}
 
 private const val GIBS = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best"
 private const val DAY = 0
@@ -46,13 +62,13 @@ private const val GRID = 16 // quads per tile side, heights sampled at the (GRID
 // disk cache folder per layer, named after source and stored format: renaming one drops its old files
 private val CACHE_DIRS = arrayOf("s2cloudless-2024", "citylights-2012", "terrarium-h${GRID + 1}")
 private val MIN_ZOOM = intArrayOf(0, 0, 5) // relief is invisible from further out
-private val MAX_ZOOM = intArrayOf(14, 8, 12) // past these, the ancestor's texture is magnified
+private val MAX_ZOOM = intArrayOf(14, 8, 14) // past these, the ancestor's texture is magnified
 private val MAX_TEXTURES = intArrayOf(320, 96, 1024) // RGB565 + mipmaps ~171 kB each, heights 578 B
-private const val MAX_Z = 14 // geometry
+private const val MAX_Z = 15 // geometry
 private const val TILE_PX = 256 // split a tile once it covers more screen pixels than its texture has
 private const val MAX_LOADING = 24
-private const val EXAGGERATION = 2.0 // relief, also in the vertex shader
-private const val MAX_RELIEF_KM = 8.85 * EXAGGERATION // Everest: culling bounds must reach this high
+const val MAX_EXAGGERATION = 2.0 // of the relief from afar, see GlobeRenderer
+private const val MAX_RELIEF_KM = 8.85 * MAX_EXAGGERATION // Everest: culling bounds must reach this high
 private val RELIEF_HORIZON = acos(R_KM / (R_KM + MAX_RELIEF_KM)) // how far past the horizon peaks still show
 private const val BASE_ZOOM = 5 // always fetched first: a few dozen tiles give every view a blurry but complete cover
 private const val CACHE_MAX = 300L shl 20 // bytes on disk, trimmed to 3/4 when exceeded
@@ -62,18 +78,18 @@ layout(location = 0) in vec3 aST; // s, t within the tile, 1 = skirt
 uniform mat4 uVP;
 uniform vec4 uTile; // Mercator x0, y0, size, skirt depth km
 uniform vec4 uHeightUv; // scale xy, offset zw into an ancestor's height grid
+uniform float uExag; // relief exaggeration
 uniform sampler2D uHeight; // km at the grid vertices, at texel centres
 out vec2 vUv;
 out vec3 vPos;
 const float PI = 3.14159265;
-const float EXAGGERATION = $EXAGGERATION;
 void main() {
     vec2 m = uTile.xy + aST.xy * uTile.z;
     float lat = m.y <= 0.0 ? PI / 2.0 : m.y >= 1.0 ? -PI / 2.0 : atan(sinh(PI * (1.0 - 2.0 * m.y))); // poles fill the caps
     float lon = m.x * 2.0 * PI - PI;
     vec2 a = aST.xy * uHeightUv.xy + uHeightUv.zw;
     float h = texture(uHeight, (a * ${GRID}.0 + 0.5) / ${GRID + 1}.0).r;
-    vPos = (6371.0 + h * EXAGGERATION - aST.z * uTile.w) * vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+    vPos = (6371.0 + h * uExag - aST.z * uTile.w) * vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
     vUv = aST.xy;
     gl_Position = uVP * vec4(vPos, 1.0);
 }"""
@@ -142,6 +158,10 @@ class EarthTiles(private val cacheDir: File) {
     private val fallback = IntArray(3)
     private var uTile = 0
     private val uUv = IntArray(3)
+    // height grids kept on the CPU too, for the camera to stay above the terrain; 1 kB each
+    private val grids = object : LinkedHashMap<Long, FloatArray>(256, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, FloatArray>) = size > 512
+    }
 
     // per frame
     private lateinit var vp: FloatArray
@@ -237,11 +257,26 @@ class EarthTiles(private val cacheDir: File) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
     }
 
-    fun draw(vp: FloatArray, eye: DoubleArray, sun: FloatArray, focal: Double, width: Int, height: Int) {
+    /** Terrain height in km (not exaggerated) at lat, lon from the finest loaded grid, 0 when none is */
+    fun heightAt(lat: Double, lon: Double): Double {
+        val mx = (wrap(lon) + 180) / 360
+        val my = latToY(lat)
+        for (z in MAX_ZOOM[HEIGHT] downTo MIN_ZOOM[HEIGHT]) {
+            val n = 1 shl z
+            val x = (mx * n).toInt().coerceIn(0, n - 1)
+            val y = (my * n).toInt().coerceIn(0, n - 1)
+            val g = grids[key(HEIGHT, z, x, y)] ?: continue
+            return sampleGrid(g, GRID + 1, mx * n - x, my * n - y)
+        }
+        return 0.0
+    }
+
+    fun draw(vp: FloatArray, eye: DoubleArray, sun: FloatArray, focal: Double, width: Int, height: Int, exag: Double) {
         repeat(4) { // spread uploads over frames
             val (key, data) = ready.poll() ?: return@repeat
             val layer = (key shr 40).toInt()
             textures[layer][key] = Tex(if (data is Bitmap) texture(data, true) else heightTexture(data as ShortArray, GRID + 1), frame)
+            if (data is ShortArray) grids[key] = FloatArray(data.size) { Half.toFloat(data[it]) }
             uploads++
             loading.remove(key)
         }
@@ -261,6 +296,7 @@ class EarthTiles(private val cacheDir: File) {
         glUniformMatrix4fv(glGetUniformLocation(prog, "uVP"), 1, false, vp, 0)
         glUniform3fv(glGetUniformLocation(prog, "uSun"), 1, sun, 0)
         glUniform3f(glGetUniformLocation(prog, "uEye"), eye[0].toFloat(), eye[1].toFloat(), eye[2].toFloat())
+        glUniform1f(glGetUniformLocation(prog, "uExag"), exag.toFloat())
         glBindVertexArray(vao)
         drawn = 0
         for (x in 0..3) for (y in 0..3) visit(2, x, y) // from zoom 2: a smooth enough silhouette

@@ -31,8 +31,9 @@ import kotlin.math.tan
 
 const val R_KM = 6371.0
 private const val FOV = 45.0 // vertical, degrees
-private const val MIN_DIST = 60.0 // free camera; closer, the 600 m/px imagery is mush
-private const val FOLLOW_MIN_DIST = 10.0 // the followed aircraft is the subject
+private const val MIN_DIST = 2.0 // free camera; closer, the ~10 m/px imagery is mush
+private const val FOLLOW_MIN_DIST = 0.5 // followed aircraft is the subject
+private const val CLEARANCE_KM = 0.2 // eye stays this far above the terrain under it
 private const val FAR_PX = 24.0 // shorter on screen than this, an aircraft is drawn as FAR_MESH
 private val FAR = Kind.entries.size // its instance bucket, after one per kind
 private val MESH_LIST by lazy { Kind.entries.map { MESHES.getValue(it) } + listOf(FAR_MESH) }
@@ -262,6 +263,7 @@ class GlobeRenderer(
     private var alt = 0.0 // km, target point
     private var heading = 0.0
     private var tilt = 0.0
+    private var exag = MAX_EXAGGERATION
 
     @Synchronized fun rotate(dx: Int, dy: Int) {
         val step = min(15.0, Math.toDegrees(goalDist / R_KM) * 0.05)
@@ -390,6 +392,8 @@ class GlobeRenderer(
         val cpu0 = System.nanoTime()
         val t = SystemClock.uptimeMillis() / 1000.0
         val dt = (t - lastT).coerceIn(0.0, 0.1)
+        // relief at true scale up close where aircraft fly over; doubled from afar where it would be invisible
+        exag = 1 + (MAX_EXAGGERATION - 1) * ((dist - 30) / 300).coerceIn(0.0, 1.0)
         lastT = t
         val f = fleet
         val now = f?.now() ?: 0.0
@@ -404,6 +408,11 @@ class GlobeRenderer(
         val tr = Math.toRadians(tilt)
         val fwd = DoubleArray(3) { north[it] * cos(hr) + east[it] * sin(hr) }
         for (i in 0..2) eye[i] = tgt[i] + dist * (up[i] * cos(tr) - fwd[i] * sin(tr))
+        // never below the ground: raise the eye straight up over the terrain under it
+        val eyeR = sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2])
+        val floor = R_KM + CLEARANCE_KM +
+            earth.heightAt(Math.toDegrees(asin(eye[1] / eyeR)), Math.toDegrees(atan2(eye[0], eye[2]))) * exag
+        if (eyeR < floor) for (i in 0..2) eye[i] *= floor / eyeR
         val camUp = DoubleArray(3) { up[it] * sin(tr) + fwd[it] * cos(tr) }
         Matrix.setLookAtM(
             view, 0, eye[0].toFloat(), eye[1].toFloat(), eye[2].toFloat(),
@@ -419,7 +428,7 @@ class GlobeRenderer(
 
         glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
         val e0 = System.nanoTime()
-        earth.draw(vp, eye, sun, focal, w, h)
+        earth.draw(vp, eye, sun, focal, w, h, exag)
         earthNs += System.nanoTime() - e0
         drawTrail(f, fi, now)
         glClear(GL_DEPTH_BUFFER_BIT) // aircraft are scaled up far beyond real size: never hide them in the ground
@@ -451,7 +460,7 @@ class GlobeRenderer(
         val i = followId?.let { f?.index?.get(it) }
         var gLat = goalLat
         var gLon = goalLon
-        var gAlt = 0.0
+        var gAlt = earth.heightAt(goalLat, goalLon) * exag // free mode looks at the ground not sea level
         var gHead = 0.0
         // free mode tilts towards the horizon when close, showing the relief
         var gTilt = 60 * ((3000 - goalDist) / 2500).coerceIn(0.0, 1.0)

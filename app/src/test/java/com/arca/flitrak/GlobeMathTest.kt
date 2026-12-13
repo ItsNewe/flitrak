@@ -56,6 +56,16 @@ class GlobeMathTest {
     }
 
     @Test
+    fun terrainGrid() {
+        assertEquals(0.3, latToY(yToLat(0.3)), 1e-9)
+        val g = floatArrayOf(0f, 1f, 2f, 3f) // 2×2: rows (0, 1), (2, 3)
+        assertEquals(0.0, sampleGrid(g, 2, 0.0, 0.0), 1e-9)
+        assertEquals(1.5, sampleGrid(g, 2, 0.5, 0.5), 1e-6)
+        assertEquals(3.0, sampleGrid(g, 2, 1.0, 1.0), 1e-6)
+        assertEquals(2.5, sampleGrid(g, 2, 0.5, 1.0), 1e-6)
+    }
+
+    @Test
     fun kindLookup() {
         val db = KindDb(intArrayOf(0x000010 shl 3 or Kind.LIGHT.code, 0x4b1234 shl 3 or Kind.BIG.code, 0xffffff shl 3 or Kind.HELI.code))
         assertEquals(Kind.BIG, db.lookup(0x4b1234))
