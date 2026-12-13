@@ -214,6 +214,7 @@ class GlobeRenderer(
     private var goalLon = start.second
     private var goalDist = start.third.coerceIn(MIN_DIST, MAX_DIST)
     private var goalTilt = 55.0 // follow mode
+    private var freeTilt = 0.0 // free mode when close, 0 = straight down
     private var orbit = 0.0 // follow mode, relative to the aircraft track
     private var followId: String? = null
     private var followDist = 50.0
@@ -255,7 +256,8 @@ class GlobeRenderer(
     }
 
     @Synchronized fun tilt(d: Double) {
-        goalTilt = (goalTilt + d).coerceIn(0.0, 75.0)
+        if (followId != null) goalTilt = (goalTilt + d).coerceIn(0.0, 75.0)
+        else freeTilt = (freeTilt + d).coerceIn(0.0, 75.0)
     }
 
     @Synchronized fun follow(id: String?) {
@@ -424,8 +426,8 @@ class GlobeRenderer(
         var gLon = goalLon
         var gAlt = earth.heightAt(goalLat, goalLon) * exag // free mode looks at the ground not sea level
         var gHead = 0.0
-        // free mode tilts towards the horizon when close, showing the relief
-        var gTilt = 60 * ((3000 - goalDist) / 2500).coerceIn(0.0, 1.0)
+        // free mode: the chosen tilt when close, eased to straight down from afar where the globe stays centred
+        var gTilt = freeTilt * ((3000 - goalDist) / 2500).coerceIn(0.0, 1.0)
         if (i != null && f != null) {
             f.position(i, p, now)
             val r = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])

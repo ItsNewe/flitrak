@@ -353,6 +353,8 @@ fun FlitrakApp() {
                         Key.DirectionRight -> if (down) if (following) renderer.orbit(10.0) else renderer.rotate(1, 0)
                         Key.ChannelUp, Key.MediaFastForward, Key.Plus, Key.Equals -> if (down) renderer.zoom(0.7)
                         Key.ChannelDown, Key.MediaRewind, Key.Minus -> if (down) renderer.zoom(1 / 0.7)
+                        Key.MediaNext, Key.PageUp -> if (down) renderer.tilt(5.0)
+                        Key.MediaPrevious, Key.PageDown -> if (down) renderer.tilt(-5.0)
                         Key.Menu -> if (down) panel = Panel.MENU
                         // OK: follow the aircraft under the crosshair, else zoom in. Hold OK: zoom out.
                         Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> when {
@@ -392,7 +394,7 @@ fun FlitrakApp() {
                 val help = when {
                     autoFollowing -> "auto-tracking · press any key to take over"
                     following -> "◀▶ orbit · ▲▼ tilt · OK zoom in · hold OK zoom out · BACK stop following"
-                    else -> "◀▲▼▶ move · OK ${hovered?.let { "follow ${it.callsign ?: it.icao24}" } ?: "zoom in"}" +
+                    else -> "◀▲▼▶ move · ⏮⏭ tilt · OK ${hovered?.let { "follow ${it.callsign ?: it.icao24}" } ?: "zoom in"}" +
                         " · hold OK zoom out · BACK menu"
                 }
                 Text(help, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
