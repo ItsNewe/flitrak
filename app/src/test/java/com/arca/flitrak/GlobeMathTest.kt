@@ -123,6 +123,21 @@ class GlobeMathTest {
     }
 
     @Test
+    fun nightRoads() {
+        fun str(s: String) = len(1, s.toByteArray())
+        // line from (100, 200) to (150, 200) at extent 512: MoveTo 1, LineTo 1 (zigzag deltas)
+        fun road(vararg tags: Int) = len(2, packed(2, *tags) + num(3, 2) + packed(4, 9, 200, 400, 10, 100, 0))
+        val transportation = str("transportation") + road(0, 0) + road(0, 0, 1, 1) + road(0, 2) +
+            len(3, "class".toByteArray()) + len(3, "brunnel".toByteArray()) +
+            len(4, str("primary")) + len(4, str("tunnel")) + len(4, str("rail")) + num(5, 512)
+        val f = nightFeatures(len(3, transportation)).single() // the tunnel and the railway are unlit
+        assertArrayEquals(floatArrayOf(800f, 1600f, 1200f, 1600f), f.parts.single(), 0f)
+        assertFalse(f.closed)
+        assertEquals(0.9f, f.weight, 0f)
+        assertEquals(15f, f.widthM, 0f)
+    }
+
+    @Test
     fun mortonOrder() {
         assertEquals(1, morton(1, 0))
         assertEquals(2, morton(0, 1))

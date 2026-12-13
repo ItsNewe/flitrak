@@ -56,20 +56,23 @@ private const val ESRI_MAX_ZOOM = 18
 
 /**
  * Tile URL per layer: day imagery from Esri close up, else Sentinel-2 cloudless (EOX, ~10 m/px at zoom 14,
- * CC BY-NC-SA); NASA GIBS city lights (~600 m/px is plenty); AWS Terrain Tiles elevation (Terrarium)
+ * CC BY-NC-SA); NASA GIBS Black Marble 2016 city lights (VIIRS, ~500 m: zoom 8, drawn from OSM past it, see
+ * NightLights.kt); AWS Terrain Tiles elevation (Terrarium)
  */
 private fun url(layer: Int, z: Int, x: Int, y: Int) = when {
     layer == DAY && esri(z) ->
         "https://ibasemaps-api.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/$z/$y/$x?token=${BuildConfig.ARCGIS_KEY}"
     layer == DAY -> "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/$z/$y/$x.jpg"
-    layer == NIGHT -> "$GIBS/VIIRS_CityLights_2012/default/GoogleMapsCompatible_Level8/$z/$y/$x.jpeg"
+    layer == NIGHT -> "$GIBS/VIIRS_Black_Marble/default/GoogleMapsCompatible_Level8/$z/$y/$x.png"
     else -> "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$x/$y.png"
 }
 private const val GRID = 16 // quads per tile side, heights sampled at the (GRID+1)² vertices
 // disk cache folder per layer, named after source and stored format: renaming one drops its old files
 private val CACHE_DIRS = arrayOf(
-    "s2cloudless-2024", "citylights-2012", "terrarium-h${GRID + 1}", "esri-world-imagery", "openfreemap-buildings",
+    "s2cloudless-2024", "blackmarble-2016", "terrarium-h${GRID + 1}", "esri-world-imagery", "openfreemap-buildings",
+    "night-osm",
 )
+private const val VIIRS_MAX_ZOOM = 8 // GIBS' night layers end there; NightLights draws the zooms past it
 
 @Volatile private var esriOff = false // after a 4xx (quota used up, bad key): Sentinel-2 for the rest of the session
 
@@ -78,13 +81,14 @@ private fun esri(z: Int) = z >= ESRI_FROM_ZOOM && BuildConfig.ARCGIS_KEY.isNotEm
 private fun cacheDir(layer: Int, z: Int) = when {
     layer == BUILD -> CACHE_DIRS[4]
     layer == DAY && esri(z) -> CACHE_DIRS[3]
+    layer == NIGHT && z > VIIRS_MAX_ZOOM -> CACHE_DIRS[5]
     else -> CACHE_DIRS[layer]
 }
 
 private fun maxZoom(layer: Int) = if (layer == DAY && esri(ESRI_MAX_ZOOM)) ESRI_MAX_ZOOM else MAX_ZOOM[layer]
 private val MIN_ZOOM = intArrayOf(0, 0, 5) // relief is invisible from further out
-private val MAX_ZOOM = intArrayOf(14, 8, 14) // past these, the ancestor's texture is magnified
-private val MAX_TEXTURES = intArrayOf(320, 96, 1024) // RGB565 + mipmaps ~171 kB each, heights 578 B
+private val MAX_ZOOM = intArrayOf(14, 14, 14) // past these, the ancestor's texture is magnified
+private val MAX_TEXTURES = intArrayOf(320, 192, 1024) // RGB565 + mipmaps ~171 kB each, heights 578 B
 private const val MAX_Z = ESRI_MAX_ZOOM // geometry
 private const val TILE_PX = 256 // split a tile once it covers more screen pixels than its texture has
 private const val MAX_LOADING = 24
@@ -578,7 +582,9 @@ class EarthTiles(private val cacheDir: File, private val assets: AssetManager) {
                         }
                     }
                 } else {
-                    val bytes = if (file.exists()) file.readBytes() else download(url(layer, z, x, y)).also { save(file, it) }
+                    val bytes = if (file.exists()) file.readBytes() else {
+                        if (layer == NIGHT && z > VIIRS_MAX_ZOOM) drawNight(z, x, y) else download(url(layer, z, x, y))
+                    }.also { save(file, it) }
                     val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: run {
                         file.delete()
@@ -595,6 +601,31 @@ class EarthTiles(private val cacheDir: File, private val assets: AssetManager) {
                 loading.remove(key)
             }
         }
+    }
+
+    /** Night tile past VIIRS' zoom: its zoom 8 ancestor, magnified, lighting OSM roads and buildings */
+    private fun drawNight(z: Int, x: Int, y: Int): ByteArray {
+        val dz = z - VIIRS_MAX_ZOOM
+        val x8 = x shr dz
+        val y8 = y shr dz
+        val file = File(cacheDir, "tiles/${CACHE_DIRS[NIGHT]}/$VIIRS_MAX_ZOOM/$x8/$y8")
+        val png = if (file.exists()) file.readBytes() else download(url(NIGHT, VIIRS_MAX_ZOOM, x8, y8)).also { save(file, it) }
+        val src = BitmapFactory.decodeByteArray(png, 0, png.size) ?: run {
+            file.delete() // e.g. two loads saving it at once
+            error("bad tile $NIGHT/$VIIRS_MAX_ZOOM/$x8/$y8")
+        }
+        // the whole ancestor drawn magnified, so bilinear filtering blends across this tile's edges as the GPU would
+        val viirs = Bitmap.createBitmap(TILE_PX, TILE_PX, Bitmap.Config.ARGB_8888)
+        val s = (1 shl dz).toFloat()
+        val m = Matrix().apply {
+            setScale(s, s)
+            postTranslate(-(x - (x8 shl dz)) * TILE_PX.toFloat(), -(y - (y8 shl dz)) * TILE_PX.toFloat())
+        }
+        Canvas(viirs).drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
+        src.recycle()
+        val metresPerPx = 2 * PI * R_KM * 1000 * cos(Math.toRadians(yToLat((y + 0.5) / (1 shl z)))) / (1 shl z) / TILE_PX
+        // ponytail: at zoom 14 the buildings fetch this same vector tile again, share the download if bandwidth matters
+        return nightTile(viirs, metresPerPx) { download(ofmUrl(z, x, y)) }.also { viirs.recycle() }
     }
 
     private fun save(file: File, bytes: ByteArray) {

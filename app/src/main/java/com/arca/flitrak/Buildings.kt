@@ -10,7 +10,7 @@ const val BUILDING_VERTEX_BYTES = 16
 const val BUCKET_LEVELS = 4 // buildings sorted into 16×16 buckets (zoom 18 cells) of their zoom 14 tile, Morton order
 
 /** Minimal protobuf reader over [b] from [i] to [end] */
-private class Pb(val b: ByteArray, var i: Int = 0, val end: Int = b.size) {
+class Pb(val b: ByteArray, var i: Int = 0, val end: Int = b.size) {
     fun more() = i < end
 
     fun varint(): Long {
@@ -205,6 +205,27 @@ private class Vertices {
 fun buildingMesh(tile: ByteArray, metresPerUnit: Double): BuildingMesh {
     val verts = Vertices()
     val bucketIdx = Array(1 shl (2 * BUCKET_LEVELS)) { Ints(0) } // triangles per bucket, merged in order at the end
+    for (l in mvtLayers(tile)) {
+        if (l.name != "building") continue
+        val ring = Ints()
+        for (f in l.features) feature(f, l.keys, l.values, 4096.0 / l.extent, metresPerUnit, ring, verts, bucketIdx)
+    }
+    val buckets = IntArray(bucketIdx.size + 1)
+    for (i in bucketIdx.indices) buckets[i + 1] = buckets[i] + bucketIdx[i].n
+    val indices = ByteBuffer.allocateDirect(max(buckets.last(), 1) * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
+    for (b in bucketIdx) indices.put(b.a, 0, b.n)
+    indices.position(0)
+    val vertices = ByteBuffer.allocateDirect(max(verts.n, 1) * BUILDING_VERTEX_BYTES).order(ByteOrder.nativeOrder())
+    vertices.put(verts.b, 0, verts.n * BUILDING_VERTEX_BYTES).position(0)
+    return BuildingMesh(vertices, indices, buckets)
+}
+
+/** Vector tile layer, its [features] still encoded */
+class MvtLayer(val name: String, val extent: Int, val keys: List<String>, val values: List<Any?>, val features: List<Pb>)
+
+/** Layers of vector [tile] */
+fun mvtLayers(tile: ByteArray): List<MvtLayer> {
+    val out = ArrayList<MvtLayer>()
     val t = Pb(tile)
     while (t.more()) {
         val k = t.varint().toInt()
@@ -229,18 +250,9 @@ fun buildingMesh(tile: ByteArray, metresPerUnit: Double): BuildingMesh {
                 else -> layer.skip(lk and 7)
             }
         }
-        if (name != "building") continue
-        val ring = Ints()
-        for (f in features) feature(f, keys, values, 4096.0 / extent, metresPerUnit, ring, verts, bucketIdx)
+        out += MvtLayer(name, extent, keys, values, features)
     }
-    val buckets = IntArray(bucketIdx.size + 1)
-    for (i in bucketIdx.indices) buckets[i + 1] = buckets[i] + bucketIdx[i].n
-    val indices = ByteBuffer.allocateDirect(max(buckets.last(), 1) * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
-    for (b in bucketIdx) indices.put(b.a, 0, b.n)
-    indices.position(0)
-    val vertices = ByteBuffer.allocateDirect(max(verts.n, 1) * BUILDING_VERTEX_BYTES).order(ByteOrder.nativeOrder())
-    vertices.put(verts.b, 0, verts.n * BUILDING_VERTEX_BYTES).position(0)
-    return BuildingMesh(vertices, indices, buckets)
+    return out
 }
 
 private fun value(p: Pb): Any? {
